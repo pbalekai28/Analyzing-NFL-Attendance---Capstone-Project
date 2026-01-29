@@ -1,0 +1,311 @@
+-- STEP #1 Creating a STORAGE INTEGRATION
+-- Storage Integrations are like a Databrick Mount Point. It's a system-to-system connection
+-- DECLARING AZURE TENANT_ID VARIABLE
+SET tenant_id_dev = '82f42e7c-6849-4dec-9e27-eca9db92044a';
+-- Create integration with Azure DEV Environment
+CREATE or REPLACE STORAGE INTEGRATION pab2884_PROJECT_STORAGE_INTEGRATION
+TYPE = EXTERNAL_STAGE -- Sets the type of integration as External
+STORAGE_PROVIDER = AZURE -- Designate Azure as the cloud storage provider
+ENABLED = TRUE -- Enables the integration
+AZURE_TENANT_ID = $tenant_id_dev -- Sets the azure_tentant_id equal to pre-set variable
+STORAGE_ALLOWED_LOCATIONS = ('azure://priblobstorage28.blob.core.windows.net/project/');
+--GRANT full rights to SYSDADMIN --
+GRANT OWNERSHIP ON INTEGRATION pab2884_PROJECT_STORAGE_INTEGRATION TO SYSADMIN;
+--ALREADY CONSENTED LINK FROM AZURE TO SNOWFLAKE
+DESC STORAGE INTEGRATION pab2884_PROJECT_STORAGE_INTEGRATION;
+
+-- STEP #2 Creating a Database and Schemas in Snowflake
+CREATE or REPLACE DATABASE project_DW
+COMMENT = 'This database is my DW for Snowflake';
+
+CREATE or REPLACE SCHEMA ELT_STAGE
+COMMENT = 'This schema is used to load data from ADLS gen2(Azure Datalake) to Snowflake';
+
+CREATE or REPLACE SCHEMA EDW_SILVER_LAYER
+COMMENT = 'This schema is used to create Silver Layer';
+
+GRANT ALL ON DATABASE project_DW TO SYSADMIN;
+SHOW GRANTS on database project_DW;
+
+-- STEP #3 Create Warehouse for compute processing and grant privileges on the warehouse to SYSDAMIN
+CREATE or REPLACE WAREHOUSE project_WH
+WITH WAREHOUSE_SIZE = 'XSMALL' --Smallest size compute in Snowflake
+WAREHOUSE_TYPE = 'STANDARD'
+AUTO_SUSPEND = 600 --cluster suspends after 5 mins of inactivity.
+AUTO_RESUME = TRUE --spins cluster back up automatically if query hits it
+MIN_CLUSTER_COUNT = 1
+MAX_CLUSTER_COUNT = 2
+SCALING_POLICY = 'STANDARD' --auto-scales if needed from 1 to 2 clusters
+COMMENT = 'DW Computing Warehouse';
+GRANT ALL, MODIFY ON WAREHOUSE project_WH TO ROLE SYSADMIN;
+SHOW GRANTS ON WAREHOUSE project_WH;
+
+-- STEP #4 Use GRANT statements to assign specific privileges to roles
+USE ROLE SECURITYADMIN;
+GRANT OWNERSHIP ON SCHEMA project_DW.ELT_STAGE TO SYSADMIN;
+GRANT OWNERSHIP ON SCHEMA project_DW.EDW_SILVER_LAYER TO SYSADMIN;
+
+-- STEP #5 Create an external stage in Snowflake to connect to your project container
+-- Use block to make sure you’re using the right role and objects.
+USE ROLE SYSADMIN;
+USE DATABASE project_dw;
+USE WAREHOUSE project_wh; -- This should be the name you gave your warehouse in step 4
+USE SCHEMA ELT_STAGE;
+-- Creates an external_stage in your ELT schema.
+CREATE OR REPLACE STAGE ELT_STAGE.ELT_PROJECT_EXTERNAL_STAGE
+COMMENT = 'Raw External Stage for the ELT Account on the RRC DataLake Blob Container'
+STORAGE_INTEGRATION = pab2884_PROJECT_STORAGE_INTEGRATION
+URL = 'azure://priblobstorage28.blob.core.windows.net/project/';
+LIST @ELT_STAGE.ELT_PROJECT_EXTERNAL_STAGE/; -- View contents of stage
+LIST @ELT_STAGE.ELT_PROJECT_EXTERNAL_STAGE/attendance.csv; -- View specific file stats
+LIST @ELT_STAGE.ELT_PROJECT_EXTERNAL_STAGE/standings.csv; -- View specific file stats
+LIST @ELT_STAGE.ELT_PROJECT_EXTERNAL_STAGE/games.csv; -- View specific file stats
+
+SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9
+FROM @ELT_STAGE.ELT_PROJECT_EXTERNAL_STAGE/attendance.csv;
+
+SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9
+FROM @ELT_STAGE.ELT_PROJECT_EXTERNAL_STAGE/games.csv;
+
+-- STEP #6 Create temporary internal tables in Snowflake to import raw layer data into tables for easier manipulation
+--use "transient" when just loading from lake to snowflake
+--Create a table to store attendance data file
+create OR replace transient table ELT_STAGE.attendance_dw (
+team string,
+team_name string,
+year int,
+total int,
+home int,
+away int,
+week int,
+weekly_attendance string
+);
+--Create a table to store games data file. Note that the column order matches the order in file
+create OR replace transient table ELT_STAGE.games_dw (
+year int,
+week string,
+home_team string,
+away_team string,
+winner string,
+tie string,
+day VARCHAR(3),
+date string,
+time string,
+pts_win int,
+pts_loss int,
+yds_win int,
+turnovers_win int,
+yds_loss int,
+turnovers_loss int,
+home_team_name string,
+home_team_city string,
+away_team_name string,
+away_team_city string
+);
+--Create a table to store standings data file. Note that the column order matches the order in file
+create OR replace transient table ELT_STAGE.standings_dw (
+team string,
+team_name string,
+year int,
+wins int,
+loss int,
+points_for int,
+points_against int,
+points_differential int,
+margin_of_victory float,
+strength_of_schedule float,
+simple_rating float,
+offensive_ranking float,
+defensive_ranking float,
+playoffs string,
+sb_winner string
+);
+
+-- Creating a FILE FORMAT --> Example (CSV with headers)
+CREATE OR REPLACE FILE FORMAT ELT_STAGE.ELT_CSV_COMMA_DELIMITED_HEADER
+COMMENT = 'File Format for CSV comma delimited Column Header files'
+COMPRESSION = 'NONE'
+TYPE = CSV -- Set file tyle
+FIELD_DELIMITER = ',' -- Delimits columns by comma
+RECORD_DELIMITER = '\n' -- Delimits rows by line break
+SKIP_HEADER = 1 -- Skip the first row and don’t treat as data
+FIELD_OPTIONALLY_ENCLOSED_BY = '\042'
+TRIM_SPACE = FALSE
+ERROR_ON_COLUMN_COUNT_MISMATCH = FALSE
+ESCAPE = '\134'
+ESCAPE_UNENCLOSED_FIELD = 'NONE'
+DATE_FORMAT = 'AUTO'
+TIMESTAMP_FORMAT = 'AUTO'
+EMPTY_FIELD_AS_NULL = TRUE;
+
+-- STEP #7 Utilize the COPY INTO command to copy data into your created Snowflake tables from the external stage
+TRUNCATE TABLE ELT_STAGE.attendance_dw;
+
+
+---copy from attendance raw file into attendance_dw table
+COPY INTO ELT_STAGE.attendance_dw
+FROM @ELT_STAGE.ELT_PROJECT_EXTERNAL_STAGE/attendance.csv
+FILE_FORMAT = ELT_STAGE.ELT_CSV_COMMA_DELIMITED_HEADER
+ON_ERROR=CONTINUE;
+
+
+-- Remove known non-numeric values
+DELETE FROM ELT_STAGE.attendance_dw 
+WHERE weekly_attendance IN ('NA', 'N/A', 'null', 'NULL', '', ' ')
+   OR weekly_attendance IS NULL;
+
+-- Add new integer column
+ALTER TABLE ELT_STAGE.attendance_dw 
+ADD COLUMN weekly_attendance_int INTEGER;
+
+-- Update new column with converted values
+UPDATE ELT_STAGE.attendance_dw 
+SET weekly_attendance_int = weekly_attendance::INTEGER;
+
+-- Drop old column
+ALTER TABLE ELT_STAGE.attendance_dw 
+DROP COLUMN weekly_attendance;
+
+-- Rename new column
+ALTER TABLE ELT_STAGE.attendance_dw 
+RENAME COLUMN weekly_attendance_int TO weekly_attendance;
+
+SELECT *
+FROM ELT_STAGE.attendance_dw;
+
+TRUNCATE TABLE ELT_STAGE.games_dw;
+---copy from games raw file into games_dw table
+COPY INTO ELT_STAGE.games_dw
+FROM @ELT_STAGE.ELT_PROJECT_EXTERNAL_STAGE/games.csv
+FILE_FORMAT = ELT_STAGE.ELT_CSV_COMMA_DELIMITED_HEADER
+ON_ERROR=CONTINUE;
+
+-- Remove known non-numeric values
+DELETE FROM ELT_STAGE.games_dw 
+WHERE week IN ('WildCard', 'Division', 'ConfChamp', 'SuperBowl', '', ' ')
+   OR week IS NULL;
+
+-- Add new integer column
+ALTER TABLE ELT_STAGE.games_dw 
+ADD COLUMN week_int INTEGER;
+
+-- Update new column with converted values
+UPDATE ELT_STAGE.games_dw 
+SET week_int = week::INTEGER;
+
+-- Drop old column
+ALTER TABLE ELT_STAGE.games_dw 
+DROP COLUMN week;
+
+-- Rename new column
+ALTER TABLE ELT_STAGE.games_dw 
+RENAME COLUMN week_int TO week;
+
+SELECT *
+FROM ELT_STAGE.games_dw;
+
+TRUNCATE TABLE ELT_STAGE.standings_dw;
+---copy from standings raw file into standings_dw table
+COPY INTO ELT_STAGE.standings_dw
+FROM @ELT_STAGE.ELT_PROJECT_EXTERNAL_STAGE/standings.csv
+FILE_FORMAT = ELT_STAGE.ELT_CSV_COMMA_DELIMITED_HEADER
+ON_ERROR=CONTINUE;
+
+SELECT *
+FROM ELT_STAGE.standings_dw;
+
+-- STEP #8 Create Views that merge raw data into a refined dataset in your silver schema for analytical use
+CREATE OR REPLACE TABLE edw_silver_layer.team_season_analytics AS (
+    SELECT DISTINCT
+        s.team AS team_city,
+        s.team_name AS team_nickname,
+        s.year,
+        s.team || ' ' || s.team_name AS full_team_name,
+        s.wins,
+        s.loss,
+        ROUND(s.wins::FLOAT / (s.wins + s.loss), 3) AS win_percentage,
+        s.points_for,
+        s.points_against,
+
+        a.total AS total_season_attendance,
+        a.home AS home_season_attendance,
+        ROUND(a.home::FLOAT / 8, 0) AS avg_home_attendance_per_game
+    FROM ELT_STAGE.standings_dw s
+    LEFT JOIN ELT_STAGE.attendance_dw a ON s.team = a.team AND s.year = a.year
+);
+
+CREATE OR REPLACE TABLE EDW_SILVER_LAYER.games_with_attendance AS (
+SELECT DISTINCT
+        g.year,
+        g.week,
+        g.home_team,
+        g.away_team,
+        g.winner,
+        TRY_TO_DATE(g.date || ' ' || g.year, 'MMMM DD YYYY') AS game_date,
+        g.day AS day_of_week,
+        g.time,
+        g.pts_win,
+        g.pts_loss,
+        (g.pts_win - g.pts_loss) AS point_differential,
+        g.yds_win,
+        g.yds_loss,
+        g.turnovers_win,
+        g.turnovers_loss,
+        a.weekly_attendance
+    FROM ELT_STAGE.games_dw g
+    INNER JOIN ELT_STAGE.attendance_dw a 
+        ON g.home_team_city = a.team 
+        AND g.year = a.year 
+        AND g.week = a.week
+);
+--Use the silver layer schema you created in Step 2
+use SCHEMA EDW_SILVER_LAYER;
+--Select records from the merged silver layer tables
+select *
+from team_season_analytics;
+
+select *
+from games_with_attendance;
+
+-- STEP #9 Create gold layer and create table that aggregates from silver table
+CREATE or REPLACE SCHEMA EDW_GOLD_LAYER
+COMMENT = 'This schema is used to create Gold Layer';
+
+GRANT ALL ON SCHEMA EDW_GOLD_LAYER TO SYSADMIN;
+SHOW GRANTS ON SCHEMA EDW_GOLD_LAYER;
+
+CREATE OR REPLACE TABLE EDW_GOLD_LAYER.team_attendance_performance AS (
+    SELECT 
+        ts.team_city,
+        ts.team_nickname,
+        ts.full_team_name,
+        ts.year,
+        AVG(ga.weekly_attendance) AS avg_weekly_attendance,
+        MAX(ga.weekly_attendance) AS highest_game_attendance,
+        MIN(ga.weekly_attendance) AS lowest_game_attendance,
+        CASE 
+            WHEN AVG(ga.weekly_attendance) >= 65000 AND ts.win_percentage >= 0.600 
+            THEN 'Premium Market'
+            WHEN AVG(ga.weekly_attendance) >= 55000 AND ts.win_percentage <= 0.500 
+            THEN 'Loyal Fanbase'
+            WHEN AVG(ga.weekly_attendance) < 55000 AND ts.win_percentage >= 0.600 
+            THEN 'Underperforming Market'
+            ELSE 'Growth Opportunity'
+        END AS market_category
+    FROM edw_silver_layer.team_season_analytics ts
+    LEFT JOIN EDW_SILVER_LAYER.games_with_attendance ga
+        ON ts.full_team_name = ga.home_team 
+        AND ts.year = ga.year
+    GROUP BY 
+        ts.team_city,
+        ts.team_nickname,
+        ts.full_team_name,
+        ts.year,
+        ts.win_percentage
+    ORDER BY 
+        ts.year DESC,
+        avg_weekly_attendance DESC
+);
+
+select *
+from team_attendance_performance;
